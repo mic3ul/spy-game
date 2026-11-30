@@ -50,3 +50,11 @@ The game is framed as a fictional secret case file, “File 017”. Each round i
 ## Images
 
 Images related to the mission location are retrieved from Wikimedia Commons. Individual files may have different licenses and attribution requirements; inspect the file page before redistributing an image outside Telegram.
+
+
+## Game phase timers
+- Player registration stays open for 2 minutes after `/spy_startgame`.
+- When registration closes, the bot starts automatically if at least 4 players joined; otherwise it closes the room.
+- Discussion lasts 5 minutes, then voting opens automatically.
+- Voting lasts 60 seconds. Votes received before the deadline are counted; a tie returns the game to a short discussion before another vote.
+- The host (or developer) can start early with `/spy_begin`.
