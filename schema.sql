@@ -8,7 +8,10 @@ CREATE TABLE IF NOT EXISTS spy_rooms (
   spy_player_id TEXT,
   scene TEXT,
   mission TEXT,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  join_deadline INTEGER,
+  discussion_deadline INTEGER,
+  vote_deadline INTEGER
 );
 CREATE TABLE IF NOT EXISTS spy_players (
   chat_id TEXT NOT NULL,
