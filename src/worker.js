@@ -1,4 +1,7 @@
 const API = (token) => "https://api.telegram.org/bot" + token + "/";
+const JOIN_WINDOW_MS = 120000;
+const VOTE_WINDOW_MS = 60000;
+const DISCUSSION_WINDOW_MS = 300000;
 const LOCATIONS = [
   { name: "سوق واقف", clue: "ممرات ضيقة وروائح العود والتوابل وأصوات الباعة." },
   { name: "كتارا", clue: "مكان يجمع الفن والثقافة والبحر في مساحة واحدة." },
@@ -165,13 +168,14 @@ async function handleMessage(env, message) {
       return say(env, chatId, "فيه ملف مفتوح بالفعل. خلّصوا الجولة أو استخدموا /spy_endgame أول.");
     }
     await resetRoom(env, chatId);
-    await env.DB.prepare("INSERT INTO spy_rooms (chat_id, title, host_id, status, round, created_at) VALUES (?, ?, ?, 'waiting', 1, ?)")
-      .bind(chatId, message.chat.title || "المجموعة", userId, Date.now()).run();
+    await env.DB.prepare("INSERT INTO spy_rooms (chat_id, title, host_id, status, round, created_at, join_deadline) VALUES (?, ?, ?, 'waiting', 1, ?, ?)")
+      .bind(chatId, message.chat.title || "المجموعة", userId, Date.now(), Date.now() + JOIN_WINDOW_MS).run();
     const keyboard = await commandKeyboard(env);
     return sendAnimated(env, chatId,
       "╭━━━ ملف سري رقم 017 ━━━╮\n╰━━━━━━━━━━━━━━━━━━╯\n\n" +
       "ورد بلاغ عن تسريب معلومة من اجتماع مغلق. أحد الموجودين ليس كما يدّعي.\n\n" +
       "اضغط Join للانضمام إلى الملف، أو Start لفتح البوت بالخاص وتفعيل استقبال بطاقتك السرّية. تحتاجون 4 لاعبين على الأقل.\n" +
+      "مهلة التسجيل دقيقتان. بعد انتهائها تبدأ الجولة تلقائياً إذا اكتمل العدد (4 لاعبين)، وإلا يُغلق الملف.\n" +
       "بعد الضغط على Start، اضغط Start داخل المحادثة الخاصة أيضاً.",
       { reply_markup: keyboard }
     );
@@ -182,7 +186,7 @@ async function handleMessage(env, message) {
     if (!players.length) return say(env, chatId, "ما فيه أحد انضم للملف للحين. استخدموا /spy_join.");
     return say(env, chatId, "👥 فريق الملف:\n" + players.map((p, i) => (i + 1) + ". " + p.first_name + (p.alive ? "" : " — خرج من الجولة")).join("\n"));
   }
-  if (cmd === "/spy_begin") return beginGame(env, chatId);
+  if (cmd === "/spy_begin") return beginGame(env, chatId, user);
   if (cmd === "/spy_vote") return openVote(env, chatId);
   if (cmd === "/spy_endgame") {
     const room = await getRoom(env, chatId);
@@ -197,6 +201,10 @@ async function handleMessage(env, message) {
 async function joinPlayer(env, chatId, user) {
   const room = await getRoom(env, chatId);
   if (!room || room.status !== "waiting") return say(env, chatId, "ما فيه ملف ينتظر لاعبين. افتحوا ملفاً جديداً بـ /spy_startgame.");
+  if (room.join_deadline && Date.now() >= room.join_deadline) {
+    await env.DB.prepare("UPDATE spy_rooms SET status='closed' WHERE chat_id=? AND status='waiting'").bind(chatId).run();
+    return say(env, chatId, "انتهت مهلة التسجيل. لا يمكن الانضمام لهذا الملف الآن.");
+  }
   const userId = String(user.id);
   const existing = await env.DB.prepare("SELECT user_id FROM spy_players WHERE chat_id = ? AND user_id = ?").bind(chatId, userId).first();
   if (existing) return say(env, chatId, "أنت مسجل معنا بالفعل يا " + mention(user) + ".");
@@ -205,17 +213,19 @@ async function joinPlayer(env, chatId, user) {
   const players = await getPlayers(env, chatId);
   return say(env, chatId, "تم تسجيل " + mention(user) + " في الملف. عدد الفريق: " + players.length + " لاعب.");
 }
-async function beginGame(env, chatId) {
+async function beginGame(env, chatId, user, fromTimer = false) {
   const room = await getRoom(env, chatId);
   if (!room || room.status !== "waiting") return say(env, chatId, "افتحوا ملفاً جديداً أولاً بـ /spy_startgame.");
+  if (!fromTimer && user && String(room.host_id) !== String(user.id) && !isDeveloper(user)) return say(env, chatId, "بدء الجولة متاح لمنشئ الملف أو المطور فقط.");
+  if (!fromTimer && room.join_deadline && Date.now() >= room.join_deadline) return say(env, chatId, "انتهت مهلة التسجيل. انتظر بدء الجولة التلقائي أو افتح ملفاً جديداً.");
   const players = await getPlayers(env, chatId);
   if (players.length < 4) return say(env, chatId, "نحتاج 4 لاعبين على الأقل عشان تبدأ اللعبة. الموجودون: " + players.length + ".");
   const location = LOCATIONS[Math.floor(Math.random() * LOCATIONS.length)];
   const spy = players[Math.floor(Math.random() * players.length)];
   const scene = SCENES[Math.floor(Math.random() * SCENES.length)];
   const mission = MISSIONS[Math.floor(Math.random() * MISSIONS.length)];
-  await env.DB.prepare("UPDATE spy_rooms SET status='playing', location=?, spy_player_id=?, scene=?, mission=? WHERE chat_id=?")
-    .bind(location.name, spy.user_id, scene, mission, chatId).run();
+  await env.DB.prepare("UPDATE spy_rooms SET status='playing', location=?, spy_player_id=?, scene=?, mission=?, join_deadline=NULL, discussion_deadline=? WHERE chat_id=?")
+    .bind(location.name, spy.user_id, scene, mission, Date.now() + DISCUSSION_WINDOW_MS, chatId).run();
   for (const player of players) {
     const isSpy = player.user_id === spy.user_id;
     const privateText = isSpy
@@ -230,7 +240,7 @@ async function beginGame(env, chatId) {
   }
   return say(env, chatId,
     "🔒 أُغلق الظرف وبدأت المهمة.\n\n" + scene + "\n\n" +
-    "عندكم 5 دقائق للنقاش. لا تذكروا الموقع صراحة. اسألوا عن تفاصيل التجربة، لا عن الاسم.\n" +
+    "عندكم 5 دقائق للنقاش. بعدها يُفتح التصويت تلقائياً لمدة دقيقة. لا تذكروا الموقع صراحة. اسألوا عن تفاصيل التجربة، لا عن الاسم.\n" +
     "بعد النقاش استخدموا /spy_vote لبدء التصويت. الجاسوس، لا تتسرع."
   );
 }
@@ -240,9 +250,9 @@ async function openVote(env, chatId) {
   const players = (await getPlayers(env, chatId)).filter(p => p.alive);
   if (players.length < 3) return say(env, chatId, "عدد اللاعبين ما يكفي للتصويت.");
   await removeVotes(env, chatId);
-  await env.DB.prepare("UPDATE spy_rooms SET status='voting' WHERE chat_id=?").bind(chatId).run();
+  await env.DB.prepare("UPDATE spy_rooms SET status='voting', vote_deadline=? WHERE chat_id=?").bind(Date.now() + VOTE_WINDOW_MS, chatId).run();
   const keyboard = { inline_keyboard: players.map(p => [{ text: "🔎 " + p.first_name, callback_data: "vote:" + p.user_id }]) };
-  return sendAnimated(env, chatId, "🗳️ لحظة الحسم. اختَر الشخص الذي تشك أنه الجاسوس. تصويتك سري:", { reply_markup: keyboard });
+  return sendAnimated(env, chatId, "🗳️ لحظة الحسم. لديك دقيقة واحدة للتصويت. اختَر الشخص الذي تشك أنه الجاسوس. تصويتك سري:", { reply_markup: keyboard });
 }
 async function handleCallback(env, query) {
   const data = query.data || "";
@@ -269,6 +279,10 @@ async function handleCallback(env, query) {
   if (data.startsWith("vote:")) {
     const room = await getRoom(env, chatId);
     if (!room || room.status !== "voting") return answerCallback(env, query.id, "التصويت غير مفتوح.");
+    if (room.vote_deadline && Date.now() >= room.vote_deadline) {
+      await answerCallback(env, query.id, "انتهى وقت التصويت.");
+      return resolveVote(env, chatId, room);
+    }
     const target = data.slice(5);
     if (target === String(user.id)) return answerCallback(env, query.id, "ما تقدر تصوّت على نفسك.");
     const voter = await env.DB.prepare("SELECT user_id FROM spy_players WHERE chat_id=? AND user_id=? AND alive=1").bind(chatId, String(user.id)).first();
@@ -288,7 +302,7 @@ async function resolveVote(env, chatId, room) {
   const rows = result.results || [];
   if (!rows.length) return;
   if (rows.length > 1 && rows[0].n === rows[1].n) {
-    await env.DB.prepare("UPDATE spy_rooms SET status='playing' WHERE chat_id=?").bind(chatId).run();
+    await env.DB.prepare("UPDATE spy_rooms SET status='playing', vote_deadline=NULL, discussion_deadline=? WHERE chat_id=?").bind(Date.now() + 60000, chatId).run();
     await removeVotes(env, chatId);
     return say(env, chatId, "⚖️ تعادل في الأصوات. ما فيه إدانة هالجولة. خذوا دقيقة للنقاش ثم استخدموا /spy_vote مرة ثانية.");
   }
@@ -296,7 +310,7 @@ async function resolveVote(env, chatId, room) {
   const players = await getPlayers(env, chatId);
   const accused = players.find(p => p.user_id === accusedId);
   const spyCaught = accusedId === room.spy_player_id;
-  await env.DB.prepare("UPDATE spy_rooms SET status=? WHERE chat_id=?").bind(spyCaught ? "guessing" : "ended", chatId).run();
+  await env.DB.prepare("UPDATE spy_rooms SET status=?, vote_deadline=NULL, discussion_deadline=NULL WHERE chat_id=?").bind(spyCaught ? "guessing" : "ended", chatId).run();
   const storyEnding = spyCaught
     ? "تم كشف الجاسوس. بقيت له فرصة أخيرة: يرسل للمحادثة الخاصة /spy_guess ثم اسم المكان. لن يُكشف الموقع قبل تخمينه."
     : "اتهمتم الشخص الخطأ. الجاسوس أفلت من الرقابة وربح الجولة.";
@@ -381,6 +395,33 @@ export default {
   },
   async scheduled(_controller, env, ctx) {
     ctx.waitUntil((async () => {
+      const now = Date.now();
+      const expired = await env.DB.prepare("SELECT * FROM spy_rooms WHERE (status='waiting' AND join_deadline IS NOT NULL AND join_deadline<=?) OR (status='playing' AND discussion_deadline IS NOT NULL AND discussion_deadline<=?) OR (status='voting' AND vote_deadline IS NOT NULL AND vote_deadline<=?)").bind(now, now, now).all();
+      for (const room of (expired.results || [])) {
+        if (room.status === "waiting") {
+          const players = await getPlayers(env, room.chat_id);
+          if (players.length >= 4) {
+            await say(env, room.chat_id, "⏱️ انتهى التسجيل. العدد اكتمل، تبدأ الجولة الآن.");
+            await beginGame(env, room.chat_id, null, true);
+          } else {
+            await env.DB.prepare("UPDATE spy_rooms SET status='closed' WHERE chat_id=? AND status='waiting'").bind(room.chat_id).run();
+            await say(env, room.chat_id, "⏱️ انتهت مهلة التسجيل ولم يكتمل الحد الأدنى (4 لاعبين). أُغلق الملف؛ افتحوا ملفاً جديداً بـ /spy_startgame.");
+          }
+        } else if (room.status === "playing") {
+          await say(env, room.chat_id, "⏱️ انتهى وقت النقاش. يبدأ التصويت الآن.");
+          await openVote(env, room.chat_id);
+        } else if (room.status === "voting") {
+          const votes = await env.DB.prepare("SELECT COUNT(*) AS n FROM spy_votes WHERE chat_id=?").bind(room.chat_id).first();
+          if (!votes || !votes.n) {
+            await env.DB.prepare("UPDATE spy_rooms SET status='playing', vote_deadline=NULL, discussion_deadline=? WHERE chat_id=? AND status='voting'").bind(now + 60000, room.chat_id).run();
+            await say(env, room.chat_id, "⏱️ انتهى التصويت دون أي أصوات. لم يُتهم أحد؛ لديكم دقيقة إضافية للنقاش.");
+            await removeVotes(env, room.chat_id);
+          } else {
+            await say(env, room.chat_id, "⏱️ انتهى وقت التصويت. تُحسب الأصوات المسجلة الآن.");
+            await resolveVote(env, room.chat_id, room);
+          }
+        }
+      }
       const target = "https://dalil-spy-bot.mic3ul-weirdwolf.workers.dev/";
       const current = await tg(env, "getWebhookInfo", {});
       if (!current || !current.ok) {
