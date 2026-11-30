@@ -202,8 +202,13 @@ async function joinPlayer(env, chatId, user) {
   const room = await getRoom(env, chatId);
   if (!room || room.status !== "waiting") return say(env, chatId, "ما فيه ملف ينتظر لاعبين. افتحوا ملفاً جديداً بـ /spy_startgame.");
   if (room.join_deadline && Date.now() >= room.join_deadline) {
+    const currentPlayers = await getPlayers(env, chatId);
+    if (currentPlayers.length >= 4) {
+      await say(env, chatId, "⏱️ انتهى التسجيل واكتمل العدد. تبدأ الجولة الآن.");
+      return beginGame(env, chatId, null, true);
+    }
     await env.DB.prepare("UPDATE spy_rooms SET status='closed' WHERE chat_id=? AND status='waiting'").bind(chatId).run();
-    return say(env, chatId, "انتهت مهلة التسجيل. لا يمكن الانضمام لهذا الملف الآن.");
+    return say(env, chatId, "انتهت مهلة التسجيل ولم يكتمل الحد الأدنى. أُغلق الملف.");
   }
   const userId = String(user.id);
   const existing = await env.DB.prepare("SELECT user_id FROM spy_players WHERE chat_id = ? AND user_id = ?").bind(chatId, userId).first();
@@ -281,6 +286,11 @@ async function handleCallback(env, query) {
     if (!room || room.status !== "voting") return answerCallback(env, query.id, "التصويت غير مفتوح.");
     if (room.vote_deadline && Date.now() >= room.vote_deadline) {
       await answerCallback(env, query.id, "انتهى وقت التصويت.");
+      const pendingVotes = await env.DB.prepare("SELECT COUNT(*) AS n FROM spy_votes WHERE chat_id=?").bind(chatId).first();
+      if (!pendingVotes || !pendingVotes.n) {
+        await env.DB.prepare("UPDATE spy_rooms SET status='playing', vote_deadline=NULL, discussion_deadline=NULL WHERE chat_id=? AND status='voting'").bind(chatId).run();
+        return say(env, chatId, "انتهى التصويت دون تسجيل أصوات. الجولة ما زالت مفتوحة؛ استخدموا /spy_vote عند الاستعداد.");
+      }
       return resolveVote(env, chatId, room);
     }
     const target = data.slice(5);
@@ -413,8 +423,8 @@ export default {
         } else if (room.status === "voting") {
           const votes = await env.DB.prepare("SELECT COUNT(*) AS n FROM spy_votes WHERE chat_id=?").bind(room.chat_id).first();
           if (!votes || !votes.n) {
-            await env.DB.prepare("UPDATE spy_rooms SET status='playing', vote_deadline=NULL, discussion_deadline=? WHERE chat_id=? AND status='voting'").bind(now + 60000, room.chat_id).run();
-            await say(env, room.chat_id, "⏱️ انتهى التصويت دون أي أصوات. لم يُتهم أحد؛ لديكم دقيقة إضافية للنقاش.");
+            await env.DB.prepare("UPDATE spy_rooms SET status='playing', vote_deadline=NULL, discussion_deadline=NULL WHERE chat_id=? AND status='voting'").bind(room.chat_id).run();
+            await say(env, room.chat_id, "⏱️ انتهى التصويت دون أي أصوات. الجولة ما زالت مفتوحة؛ استخدموا /spy_vote عند الاستعداد.");
             await removeVotes(env, room.chat_id);
           } else {
             await say(env, room.chat_id, "⏱️ انتهى وقت التصويت. تُحسب الأصوات المسجلة الآن.");
